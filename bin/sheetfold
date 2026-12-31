@@ -1,0 +1,264 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+use Sheetfold\Csv;
+use Sheetfold\ImportSet;
+use Sheetfold\Reader;
+use Sheetfold\Writer;
+
+$root = dirname(__DIR__);
+if (is_file($root . '/vendor/autoload.php')) {
+    require $root . '/vendor/autoload.php';
+} else {
+    spl_autoload_register(static function (string $class) use ($root): void {
+        if (str_starts_with($class, 'Sheetfold\\')) {
+            $file = $root . '/src/' . str_replace('\\', '/', substr($class, 10)) . '.php';
+            if (is_file($file)) {
+                require $file;
+            }
+        }
+    });
+    require $root . '/src/functions.php';
+}
+
+function parseArgs(array $argv): array
+{
+    $positional = [];
+    $flags = [];
+    $count = count($argv);
+    for ($i = 0; $i < $count; $i++) {
+        $arg = $argv[$i];
+        if (str_starts_with($arg, '--')) {
+            $next = $argv[$i + 1] ?? null;
+            if ($next === null || str_starts_with($next, '--')) {
+                $flags[$arg] = true;
+            } else {
+                $flags[$arg] = $next;
+                $i++;
+            }
+        } else {
+            $positional[] = $arg;
+        }
+    }
+    return [$positional, $flags];
+}
+
+function fail(string $message): never
+{
+    fwrite(STDERR, "error: {$message}\n");
+    exit(1);
+}
+
+/** @return array{header: ?list<string>, rows: \Generator} */
+function csvInput(string $path, string $delimiter, bool $hasHeader): array
+{
+    $fh = fopen($path, 'rb');
+    if ($fh === false) {
+        fail("cannot open: {$path}");
+    }
+    $parser = Csv::parse($fh, ['delimiter' => $delimiter]);
+    $hasFirst = $parser->valid();
+    $first = $hasFirst ? $parser->current() : null;
+    if ($hasFirst) {
+        $parser->next();
+    }
+    $header = $hasHeader ? ($first ?? null) : null;
+    $rows = (static function () use ($parser, $hasFirst, $first, $hasHeader): \Generator {
+        if (!$hasHeader && $hasFirst) {
+            yield $first;
+        }
+        while ($parser->valid()) {
+            yield $parser->current();
+            $parser->next();
+        }
+    })();
+    return ['header' => $header, 'rows' => $rows];
+}
+
+/** @return array{header: ?list<string>, rows: \Generator} */
+function jsonlInput(string $path): array
+{
+    $fh = fopen($path, 'rb');
+    if ($fh === false) {
+        fail("cannot open: {$path}");
+    }
+    $header = null;
+    $pending = null;
+    $firstLine = fgets($fh);
+    if ($firstLine !== false) {
+        $value = json_decode(trim($firstLine), true);
+        if (is_array($value) && !array_is_list($value)) {
+            $header = array_map('strval', array_keys($value));
+            $pending = array_values($value);
+        } elseif (is_array($value)) {
+            $pending = $value;
+        } else {
+            fail('jsonl rows must be arrays or objects');
+        }
+    }
+    $rows = (static function () use ($fh, $header, $pending): \Generator {
+        if ($pending !== null) {
+            yield $pending;
+        }
+        while (($line = fgets($fh)) !== false) {
+            $line = trim($line);
+            if ($line === '') {
+                continue;
+            }
+            $value = json_decode($line, true);
+            if (is_array($value) && !array_is_list($value)) {
+                if ($header === null) {
+                    $header = array_map('strval', array_keys($value));
+                }
+                yield array_map(static fn ($k) => $value[$k] ?? null, $header);
+            } elseif (is_array($value)) {
+                yield $value;
+            } else {
+                fail('jsonl rows must be arrays or objects');
+            }
+        }
+    })();
+    return ['header' => $header, 'rows' => $rows];
+}
+
+function cmdSplit(array $args): void
+{
+    $input = $args[0] ?? null;
+    if ($input === null) {
+        fail('usage: sheetfold split <input.csv|input.jsonl> [--out dir]');
+    }
+    if (!is_file($input)) {
+        fail("input not found: {$input}");
+    }
+    $ext = strtolower(pathinfo($input, PATHINFO_EXTENSION));
+    $format = $args['--format'] ?? (in_array($ext, ['jsonl', 'ndjson', 'json'], true) ? 'jsonl' : 'csv');
+    $hasHeader = $format === 'csv' ? !isset($args['--no-header']) : false;
+
+    $source = $format === 'csv'
+        ? csvInput($input, $ext === 'tsv' ? "\t" : ',', $hasHeader)
+        : jsonlInput($input);
+
+    $outDir = (string) ($args['--out'] ?? (pathinfo($input, PATHINFO_FILENAME) . '-sheetfold'));
+    $t0 = microtime(true);
+    $manifest = Writer::writeChunks($source['rows'], [
+        'outDir' => $outDir,
+        'rowsPerFile' => (int) ($args['--rows-per-file'] ?? 500000),
+        'rowsPerSheet' => (int) ($args['--rows-per-sheet'] ?? 500000),
+        'prefix' => (string) ($args['--prefix'] ?? 'part'),
+        'sheetName' => (string) ($args['--sheet-name'] ?? 'Sheet1'),
+        'header' => $source['header'],
+        'level' => (int) ($args['--level'] ?? 1),
+    ]);
+    $sheets = 0;
+    $bytes = 0;
+    foreach ($manifest['parts'] as $part) {
+        $sheets += count($part['sheets']);
+        $bytes += $part['bytes'];
+    }
+    printf("rows      : %d\n", $manifest['totalRows']);
+    printf("parts     : %d\n", count($manifest['parts']));
+    printf("sheets    : %d\n", $sheets);
+    printf("bytes     : %d\n", $bytes);
+    printf("elapsed   : %.2fs\n", microtime(true) - $t0);
+    printf("manifest  : %s\n", realpath($outDir . '/manifest.json') ?: $outDir . '/manifest.json');
+}
+
+function cmdRead(array $args): void
+{
+    $input = $args[0] ?? null;
+    if ($input === null) {
+        fail('usage: sheetfold read <file.xlsx> [--sheet name|index] [--limit N] [--json]');
+    }
+    $sheetArg = $args['--sheet'] ?? null;
+    $sheet = $sheetArg === null ? 0 : (preg_match('/^\d+$/', (string) $sheetArg) ? (int) $sheetArg : (string) $sheetArg);
+    $limit = isset($args['--limit']) ? (int) $args['--limit'] : PHP_INT_MAX;
+    $count = 0;
+    $json = isset($args['--json']);
+    foreach (Reader::readRows($input, ['sheet' => $sheet]) as $row) {
+        $count++;
+        if ($count <= $limit) {
+            if ($json) {
+                echo json_encode($row['values'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . "\n";
+            } else {
+                $cells = array_map(static fn ($v) => $v === null ? '' : (is_bool($v) ? ($v ? 'true' : 'false') : (string) $v), $row['values']);
+                echo implode("\t", $cells) . "\n";
+            }
+        }
+    }
+    if ($limit !== PHP_INT_MAX && $count > $limit) {
+        fwrite(STDERR, "... ({$count} rows total)\n");
+    } else {
+        fwrite(STDERR, "rows: {$count}\n");
+    }
+}
+
+function cmdSheets(array $args): void
+{
+    $input = $args[0] ?? null;
+    if ($input === null) {
+        fail('usage: sheetfold sheets <file.xlsx>');
+    }
+    foreach (Reader::listSheets($input) as $sheet) {
+        echo $sheet['name'] . "\t" . $sheet['entry'] . "\n";
+    }
+}
+
+function cmdVerify(array $args): void
+{
+    $input = $args[0] ?? null;
+    if ($input === null) {
+        fail('usage: sheetfold verify <manifest.json>');
+    }
+    $manifest = ImportSet::loadManifest($input);
+    $problems = ImportSet::verifySet($input);
+    if ($problems) {
+        foreach ($problems as $problem) {
+            echo "FAIL {$problem}\n";
+        }
+        exit(1);
+    }
+    $rows = 0;
+    foreach (ImportSet::rows($input) as $row) {
+        if ($row['index'] !== $rows) {
+            fail("row index gap at {$rows}");
+        }
+        $rows++;
+    }
+    if ($rows !== (int) $manifest['totalRows']) {
+        fail('read ' . $rows . ' rows, manifest says ' . $manifest['totalRows']);
+    }
+    printf("OK: %d parts, %d rows, hashes and indexes consistent\n", count($manifest['parts']), $rows);
+}
+
+[$positional, $flags] = parseArgs(array_slice($argv, 1));
+$command = $positional[0] ?? null;
+$rest = array_slice($positional, 1);
+$rest[0] = $rest[0] ?? null;
+$args = $flags + [0 => $rest[0]];
+
+try {
+    switch ($command) {
+        case 'split':
+            cmdSplit($args);
+            break;
+        case 'read':
+            cmdRead($args);
+            break;
+        case 'sheets':
+            cmdSheets($args);
+            break;
+        case 'verify':
+            cmdVerify($args);
+            break;
+        default:
+            echo "sheetfold — bounded-memory xlsx read/write/split (PHP edition)\n\nusage:\n"
+                . "  sheetfold split <input.csv|input.jsonl> [--out dir] [--rows-per-file N] [--rows-per-sheet N] [--no-header]\n"
+                . "  sheetfold read <file.xlsx> [--sheet name|n] [--limit N] [--json]\n"
+                . "  sheetfold sheets <file.xlsx>\n"
+                . "  sheetfold verify <manifest.json>\n";
+    }
+} catch (\Throwable $e) {
+    fail($e->getMessage());
+}

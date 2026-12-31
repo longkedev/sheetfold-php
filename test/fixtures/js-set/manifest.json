@@ -1,0 +1,54 @@
+{
+  "format": "sheetfold/1",
+  "version": "0.1.0",
+  "createdAt": "2026-12-31T02:23:19.911Z",
+  "rowsPerFile": 6,
+  "rowsPerSheet": 4,
+  "hasHeader": true,
+  "columns": [
+    "id",
+    "name",
+    "city",
+    "amount"
+  ],
+  "totalRows": 10,
+  "parts": [
+    {
+      "file": "part-0001.xlsx",
+      "bytes": 2859,
+      "sha256": "b1aa1b5716dcf7e148afc7890270c60723ef543e6810010b4bb0e29b2360600d",
+      "rows": 6,
+      "sheets": [
+        {
+          "name": "Sheet1",
+          "entry": "xl/worksheets/sheet1.xml",
+          "rows": 4,
+          "startIndex": 0,
+          "firstDataRow": 2
+        },
+        {
+          "name": "Sheet1_2",
+          "entry": "xl/worksheets/sheet2.xml",
+          "rows": 2,
+          "startIndex": 4,
+          "firstDataRow": 2
+        }
+      ]
+    },
+    {
+      "file": "part-0002.xlsx",
+      "bytes": 2390,
+      "sha256": "51d0cb9c2d0371285c8c79540453af32e86854a813e89c9bd96e89af05bde630",
+      "rows": 4,
+      "sheets": [
+        {
+          "name": "Sheet1_3",
+          "entry": "xl/worksheets/sheet1.xml",
+          "rows": 4,
+          "startIndex": 6,
+          "firstDataRow": 2
+        }
+      ]
+    }
+  ]
+}

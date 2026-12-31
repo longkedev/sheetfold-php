@@ -1,0 +1,8 @@
+/vendor/
+/composer.lock
+*.xlsx
+*.json.tmp
+.DS_Store
+/out/
+/sample-*/
+!test/fixtures/**
