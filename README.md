@@ -4,6 +4,30 @@ Bounded-memory xlsx streaming for PHP, with **automatic splitting into parts (fi
 
 > The pain it targets: importing/exporting millions of rows without hitting `memory_limit`, and without a human manually cutting one big file into fixed-size chunks and importing them one by one.
 
+## Install
+
+Requires **PHP 8.1+** with `ext-zip`, `ext-xmlreader`, `ext-json` and `ext-zlib` (`ext-mbstring` is optional, used to truncate cells at Excel's 32,767-character limit by UTF-8 characters instead of bytes). No Composer dependencies.
+
+```bash
+# Not on Packagist yet — install from GitHub:
+composer config repositories.sheetfold-php vcs https://github.com/longkedev/sheetfold-php
+composer require longkedev/sheetfold-php:@dev
+# once published: composer require longkedev/sheetfold-php
+```
+
+Without Composer, register the bundled autoloader:
+
+```php
+spl_autoload_register(static function (string $class): void {
+    if (str_starts_with($class, 'Sheetfold\\')) {
+        require __DIR__ . '/sheetfold-php/src/' . str_replace('\\', '/', substr($class, 10)) . '.php';
+    }
+});
+require __DIR__ . '/sheetfold-php/src/functions.php';
+```
+
+## Quick start
+
 ```php
 use function Sheetfold\{writeChunks, importSet, locateRow};
 
@@ -26,10 +50,251 @@ foreach (importSet('./out/manifest.json') as $row) {
 ```
 
 ```bash
-bin/sheetfold split big.csv --out ./out --rows-per-file 500000 --rows-per-sheet 200000
-bin/sheetfold verify ./out/manifest.json     # hashes, sizes, row counts, index continuity
-bin/sheetfold read ./out/part-0001.xlsx --limit 5
+php bin/sheetfold split big.csv --out ./out --rows-per-file 500000 --rows-per-sheet 200000
+php bin/sheetfold verify ./out/manifest.json     # hashes, sizes, row counts, index continuity
+php bin/sheetfold read ./out/part-0001.xlsx --limit 5
 ```
+
+With Composer installed the binary is `vendor/bin/sheetfold`.
+
+## Usage
+
+### 1. Split a CSV / JSONL file into importable parts (CLI, no code)
+
+```bash
+php bin/sheetfold split orders.csv \
+  --out ./orders-parts \
+  --rows-per-file 500000 \
+  --rows-per-sheet 200000
+
+# output:
+# rows      : 1000000
+# parts     : 2
+# sheets    : 6
+# bytes     : 86097000
+# elapsed   : 18.7s
+# manifest  : /abs/path/orders-parts/manifest.json
+```
+
+The first row of a CSV is used as the header (written as row 1 of every sheet, excluded from data counts). Pass `--no-header` for a headerless CSV. `.tsv` input is split on tabs automatically; `.jsonl` / `.ndjson` / `.json` input is read one JSON array or object per line (object keys of the first line become the header). `--format csv|jsonl` overrides the extension. The input and every output are streamed through temp files; memory does not grow with the row count.
+
+### 2. Export rows from your application
+
+`writeChunks(iterable $rows, array $options): array` accepts arrays, generators, iterators or any `Traversable` yielding a list of cell values, writes the part files and `manifest.json`, and returns the manifest array:
+
+```php
+use function Sheetfold\writeChunks;
+
+function orderRows(PDO $pdo, int $batch = 5000): Generator
+{
+    $lastId = 0;
+    for (;;) {
+        $stmt = $pdo->prepare(
+            'SELECT id, customer, city, amount, created_at
+               FROM orders WHERE id > ? ORDER BY id LIMIT ' . $batch
+        );
+        $stmt->execute([$lastId]);
+        $rows = $stmt->fetchAll(PDO::FETCH_NUM);
+        if ($rows === []) {
+            return;
+        }
+        foreach ($rows as $r) {
+            $lastId = (int) $r[0];
+            // PDO often returns numeric columns as strings — cast if you want numeric cells.
+            yield [(int) $r[0], (string) $r[1], (string) $r[2], (float) $r[3], $r[4]];
+        }
+    }
+}
+
+$manifest = writeChunks(orderRows($pdo), [
+    'outDir'       => './export/orders',
+    'header'       => ['id', 'customer', 'city', 'amount', 'created_at'],
+    'rowsPerFile'  => 500_000,   // close a part file at 500k data rows
+    'rowsPerSheet' => 200_000,   // start a new worksheet inside it every 200k rows
+    'onProgress'   => static function (array $p): void {
+        fwrite(STDERR, sprintf("%d rows, %d part(s) open\n", $p['rows'], $p['parts']));
+    },
+]);
+
+printf("%d rows in %d part(s)\n", $manifest['totalRows'], count($manifest['parts']));
+foreach ($manifest['parts'] as $part) {
+    printf("  %s: %d rows, %d bytes, %d sheet(s)\n", $part['file'], $part['rows'], $part['bytes'], count($part['sheets']));
+}
+```
+
+Cell value handling on write:
+
+| PHP value | Written as |
+|---|---|
+| `int` | numeric cell |
+| finite `float` | numeric cell (`INF`/`NAN` are skipped) |
+| `bool` | boolean cell (`t="b"`) |
+| `DateTimeInterface` (`DateTime`, `DateTimeImmutable`, Carbon, …) | Excel serial number with a `yyyy-mm-dd hh:mm:ss` format applied |
+| `string`, `Stringable` object, other scalars | inline string (`t="inlineStr"`), truncated to Excel's 32,767-character limit |
+| `null`, `''` | empty cell (omitted from XML) |
+| other arrays / objects | `TypeError` |
+
+A numeric string such as `'42'` stays a string (it is written as `inlineStr` and reads back as a string); cast to `int`/`float` first if you want a number. Rows may have different lengths and the `header` need not match the data width. Each part stays at or below `rowsPerFile` rows; a sheet is closed when it reaches `rowsPerSheet` rows or when its part file is closed. If a row source or value throws mid-write, the current part is aborted and its partial file is removed; no `manifest.json` is written.
+
+### 3. Read an existing `.xlsx` / `.xlsm` without loading it
+
+```php
+use function Sheetfold\{readRows, listSheets};
+
+foreach (listSheets('big.xlsx') as $sheet) {
+    echo $sheet['name'], "\t", $sheet['entry'], "\n";
+    // ['name' => 'Sheet1', 'entry' => 'xl/worksheets/sheet1.xml']
+}
+
+foreach (readRows('big.xlsx', ['sheet' => 'Sheet1', 'limit' => 5]) as $row) {
+    var_dump($row['rowNumber'], $row['values']);
+}
+
+// whole sheet, bounded memory
+$count = 0;
+foreach (readRows('big.xlsx', ['sheet' => 0]) as $row) {
+    $count++;
+    // ... handle $row['values']
+}
+```
+
+`$row` is `['rowNumber' => int, 'values' => list<mixed>]`:
+
+- `values` is a **list padded with `null`** up to the highest populated column of that row; empty cells inside the row are `null`. Missing trailing cells are not included. Check cells with `$row['values'][$i] ?? null`.
+- Numbers come back as `int` or `float`, booleans as `bool`, inline/shared strings as `string`.
+- Dates come back as **Excel serial numbers** (a float), both for numeric date cells and ISO 8601 `t="d"` cells; number formats are not applied on read. Convert with `\PhpOffice\PhpSpreadsheet\Shared\Date::excelToDateTimeObject()` or your own epoch math if needed.
+- Error values (`#DIV/0!`, `#N/A`, …) come back as strings; formula cells yield their cached value (formulas and styles are not preserved).
+- `rowNumber` is the **original 1-based sheet row number**, so sparse sheets keep their real positions (a single cell at row 1,048,576 yields one row with `rowNumber: 1048576`, not a million rows).
+- A `readRows` call is a generator: if you `break` early, the generator is destroyed and its `finally` block closes the zip, frees the shared-string spill file and removes any input temp copy. If you keep the generator in a variable, `unset($gen)` when done.
+
+`$input` may be a file path, a `SplFileInfo`, or a stream resource (`fopen(...)`, `php://input`, an S3/HTTP stream wrapper). Resources are copied once to a temp file because reading needs two passes over the zip. Sheet selection: `sheet => 0` (default) is the first worksheet, or pass the exact worksheet name; chartsheets, dialog sheets and macro sheets are not listed and reading one by name throws a descriptive `Sheetfold\SheetfoldException`.
+
+### 4. Re-import a part set as one logical table
+
+```php
+use Sheetfold\ImportSet;
+use Sheetfold\UnsupportedFormatException;
+use function Sheetfold\{importSet, verifySet, locateRow};
+
+$manifestPath = './out/manifest.json';
+
+$problems = verifySet($manifestPath);           // list<string>, empty = OK
+if ($problems !== []) {
+    throw new RuntimeException('part set is damaged: ' . implode('; ', $problems));
+}
+
+$manifest = ImportSet::loadManifest($manifestPath);
+$errors = [];
+
+foreach (importSet($manifestPath) as $row) {
+    try {
+        $stmt->execute($row['values']);
+    } catch (Throwable $e) {
+        // locateRow maps a global row index back to part / sheet / rowNumber
+        $where = locateRow($manifest, $row['index']);
+        $errors[] = [
+            'index'     => $row['index'],
+            'part'      => $where['part'] ?? null,
+            'sheet'     => $where['sheet'] ?? null,
+            'rowNumber' => $where['rowNumber'] ?? null,
+            'error'     => $e->getMessage(),
+        ];
+    }
+}
+
+file_put_contents('import-errors.json', json_encode($errors, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
+printf("checked %d rows, %d failed\n", $manifest['totalRows'], count($errors));
+```
+
+`importSet($manifestOrPath, $options)` accepts a manifest path or a decoded manifest array, and yields `['index' => int, 'rowNumber' => int, 'values' => list<mixed>, 'part' => string, 'sheet' => string]`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `verify` | `false` | Verify each part's sha256 before reading it (throws `SheetfoldException` on mismatch). |
+| `baseDir` | directory of the manifest (or `getcwd()` for an array manifest) | Where the `part-*.xlsx` files live. |
+| `skipHeader` | `$manifest['hasHeader'] ?? false` | Skip row 1 of each sheet (the header). Set `false` to receive header rows as data. |
+| `readOptions` | `[]` | Extra options forwarded to `Reader::readRows` for each sheet (`memoryLimitStrings`, `memoryLimitBytes`). Do not pass `sheet`; it is set per segment. |
+
+`verifySet($manifestOrPath): array` checks that every part file exists, matches its recorded byte size and sha256, and that `totalRows` equals the sum of part row counts. It returns a list of human-readable problems (empty means OK); the `sheetfold verify` CLI additionally streams every row to confirm index continuity. `locateRow(array $manifest, int $index): ?array` returns `['part' => ..., 'sheet' => ..., 'rowNumber' => ...]` or `null`; `rowNumber` is the row number inside that part's sheet — exactly what an error receipt needs so an operator can open the right workbook at the right row.
+
+`importSet` reads parts sequentially in manifest order (one row in memory at a time). To stream just one part directly, use `readRows('part-0001.xlsx', ['sheet' => 'Sheet1'])`.
+
+### 5. Low-level helpers
+
+| Function / class | Purpose |
+|---|---|
+| `Sheetfold\parseCsv($source, ['delimiter' => ','])` | Generator of `list<string>` from a stream resource or a string. Handles quotes, doubled quotes, embedded newlines, CRLF and a UTF-8 BOM. |
+| `Sheetfold\Format::detect(string $path): string` | Real format from magic bytes: `xlsx`, `xlsm`, `xls`, `xlsb`, `ods`, `csv`, `tsv`, `html`, `rtf`, `spreadsheetml`, `xml`, `docx`, `pptx`, `zip`, `ole2`, `empty`, `binary`, …. |
+| `Sheetfold\SharedStrings` | Shared-string table used internally; constructor `new SharedStrings(int $limitStrings = 300000, int $limitBytes = 50331648)`; methods `add(string)`, `get(int): ?string`, `count()`, `spilled()`, `cleanup()`. Spills to a temp file when over budget. |
+| `Sheetfold\ImportSet::loadManifest($path)`, `segments($manifest)`, `sha256File($path)` | Manifest loading, flattened sheet segments, file hashing. |
+| `Sheetfold\Reader`, `Sheetfold\Writer`, `Sheetfold\PartWriter` | Class-level equivalents of the helper functions if you prefer static calls. |
+
+### 6. Errors and unsupported formats
+
+- **`Sheetfold\UnsupportedFormatException`** (extends `SheetfoldException`) is thrown for `.xls`, `.xlsb`, `.ods`, and files whose real content is HTML / RTF / CSV / XML renamed to `.xls`; its readonly property `$e->format` holds the detected format, and the message explains how to convert (`soffice --headless --convert-to xlsx`). Catch it to branch:
+
+```php
+try {
+    foreach (readRows($upload) as $row) { /* ... */ }
+} catch (UnsupportedFormatException $e) {
+    http_response_code(415);
+    echo json_encode(['error' => 'unsupported', 'format' => $e->format, 'hint' => $e->getMessage()]);
+}
+```
+
+- **`Sheetfold\SheetfoldException`** covers missing files, a missing workbook part, a bad sheet name/index, a bad manifest or a corrupt zip package.
+- **`TypeError`** is thrown for invalid argument types (e.g. `writeChunks` row not an array, a cell value that is an array, `parseCsv` source neither string nor resource).
+- To inspect a format without exceptions call `Sheetfold\Format::detect($path)` first. See "Formats" below for the full read/refuse table.
+
+See the [Manifest format](#manifest-format-sheetfold1) section for the exact `manifest.json` schema shared with the Node.js edition.
+
+## CLI reference
+
+```bash
+php bin/sheetfold split <input.csv|input.tsv|input.jsonl> [options]
+  --out <dir>             output directory (default: <input>-sheetfold)
+  --rows-per-file <n>     max data rows per xlsx file (default 500000)
+  --rows-per-sheet <n>    max data rows per worksheet (default 500000)
+  --prefix <name>         file prefix, produces <name>-0001.xlsx (default "part")
+  --sheet-name <name>     base sheet name (default "Sheet1"; later sheets get _2, _3, …)
+  --level <0-9>           deflate level (default 1; 0 = store)
+  --format <csv|jsonl>    force input format (default: by extension; .tsv = tab CSV)
+  --no-header             CSV has no header row
+
+php bin/sheetfold read <file.xlsx> [--sheet <name|index>] [--limit <n>] [--json]
+  tab-separated rows to stdout; --json prints one JSON array per row;
+  a summary line ("rows: N") goes to stderr
+
+php bin/sheetfold sheets <file.xlsx>
+  prints "<sheet name>\t<zip entry>" for each worksheet
+
+php bin/sheetfold verify <manifest.json>
+  checks sizes, sha256 and reads every row to confirm gap-free indexes;
+  exits 1 with "FAIL …" lines on any problem
+```
+
+## Common recipes
+
+**Replacing the manual split-and-import workflow.** Run `bin/sheetfold split` on the CSV/JSONL export from the old system, keep `manifest.json` together with the `part-*.xlsx` files, and let the importer call `importSet` once. It recovers the original global order, so the importer needs no "which file was I on?" state; `verifySet` tells you whether a part was truncated or altered in transit.
+
+**Error receipts an operator can act on.** Record `{ index, part, sheet, rowNumber }` for each rejected row, either from the `importSet` row itself or via `locateRow`. `part` + `sheet` + `rowNumber` open the exact cell in the split workbook; `index` is the row's position in the original unsplit table.
+
+```php
+use function Sheetfold\importSet;
+
+$out = fopen('rejected.csv', 'wb');
+fputcsv($out, ['index', 'part', 'sheet', 'rowNumber', 'error']);
+foreach (importSet('./out/manifest.json') as $row) {
+    if (($error = validateRow($row['values'])) !== null) {
+        fputcsv($out, [$row['index'], $row['part'], $row['sheet'], $row['rowNumber'], $error]);
+    }
+}
+fclose($out);
+```
+
+**Cross-runtime handoff.** `sheetfold-php` and the Node.js edition [`sheetfold`](https://github.com/longkedev/sheetfold) read and write the same `sheetfold/1` manifest and the same part files. A PHP exporter can feed a Node importer (or the reverse) with no conversion step — ship `manifest.json` and the `part-*.xlsx` files together and keep their relative layout (use `baseDir` if you relocate them).
+
+**Tuning memory.** Peak memory is flat with row count (about 2 MB for the 1M-row benchmark at a 128 MB `memory_limit`). The only growth vector is the number of *unique* shared strings in an input workbook: lower `memoryLimitStrings` / `memoryLimitBytes` in `readRows` options to spill the shared-string table to the temp directory sooner. `writeChunks` never builds a shared-string table at all (it writes inline strings). Streams passed to `readRows` are copied once to a temp file because the zip is read in two passes; pass a file path to avoid that copy.
 
 ## What's in the box
 
@@ -109,7 +374,7 @@ The format is detected from magic bytes (and the zip central directory), never f
 
 ```bash
 composer validate --no-check-publish
-php test/run.php                              # 18 tests, no PHPUnit required
+php test/run.php                              # 23 tests, no PHPUnit required
 php -d memory_limit=128M bench/bench.php      # 1M rows
 php -d memory_limit=128M bench/bench.php 200000 --keep
 ```
