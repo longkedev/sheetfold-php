@@ -36,7 +36,13 @@ final class Format
                 return self::classifyOle2($fh, $size);
             }
             if (strlen($head) >= 4 && substr($head, 0, 2) === 'PK') {
-                return self::classifyZip(self::zipEntryNames($fh, $size));
+                $names = self::zipEntryNames($fh, $size);
+                $class = self::classifyZip($names);
+                if ($class === 'zip' && $names !== null && in_array('_rels/.rels', $names, true)) {
+                    // workbook parts that are not at the conventional xl/workbook.xml path
+                    $class = self::classifyZipPackage($path, $names);
+                }
+                return $class;
             }
             if (str_contains($head, "\0")) {
                 return 'binary';
@@ -156,6 +162,55 @@ final class Format
             return 'ods';
         }
         return 'zip';
+    }
+
+    /**
+     * For zip archives that are not the conventional layout: follow the package-level
+     * officeDocument relationship (`_rels/.rels`) to find out whether a workbook (.xml/.bin)
+     * is inside, regardless of its name or directory.
+     *
+     * @param list<string> $names
+     */
+    private static function classifyZipPackage(string $path, array $names): string
+    {
+        $zip = new \ZipArchive();
+        if ($zip->open($path, \ZipArchive::RDONLY) !== true) {
+            return 'zip';
+        }
+        try {
+            $rels = $zip->getFromName('_rels/.rels');
+            if ($rels === false) {
+                return 'zip';
+            }
+            $target = null;
+            if (preg_match_all('/<Relationship\b([^>]*?)\/?>/', $rels, $m)) {
+                foreach ($m[1] as $attrs) {
+                    if (preg_match('/\bType="([^"]*)"/', $attrs, $tm) && str_ends_with(strtolower($tm[1]), '/officedocument')
+                        && preg_match('/\bTarget="([^"]*)"/', $attrs, $tg)) {
+                        $target = ltrim(str_replace('\\', '/', $tg[1]), '/');
+                        break;
+                    }
+                }
+            }
+            if ($target === null) {
+                return 'zip';
+            }
+            $lower = strtolower($target);
+            if (str_ends_with($lower, '.bin')) {
+                return 'xlsb';
+            }
+            if (str_ends_with($lower, '.xml')) {
+                foreach ($names as $name) {
+                    if (str_ends_with($name, 'vbaProject.bin')) {
+                        return 'xlsm';
+                    }
+                }
+                return 'xlsx';
+            }
+            return 'zip';
+        } finally {
+            $zip->close();
+        }
     }
 
     /** @param resource $fh */

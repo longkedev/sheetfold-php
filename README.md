@@ -35,7 +35,7 @@ bin/sheetfold read ./out/part-0001.xlsx --limit 5
 
 | Piece | What it does |
 |---|---|
-| `readRows($input, $options)` | Streams rows out of any `.xlsx` / `.xlsm` (Excel, WPS, ExcelJS, PhpSpreadsheet files; shared strings included). Never loads the worksheet; memory is one row plus a 256 KB chunk. |
+| `readRows($input, $options)` | Streams rows out of any `.xlsx` / `.xlsm` (Excel, WPS, ExcelJS, PhpSpreadsheet, LibreOffice files; shared strings included). Never loads the worksheet; memory is one row plus a 256 KB chunk. Handles CDATA sections, ISO 8601 date cells (`t="d"`), rich-text runs and phonetic runs. |
 | `SharedStrings` | Shared-string table that spills to a temp file once it exceeds a budget, so high-cardinality columns no longer mean OOM. |
 | `writeChunks($rows, $options)` | Streams rows into `.xlsx` parts. Writes `inlineStr` only (no shared-string table at all) and builds the zip from per-sheet temp files. |
 | `importSet($manifest)` | Reads every part of a manifest as one logical stream with global `index` and original `rowNumber`. |
@@ -57,18 +57,30 @@ No Composer dependencies. `composer.json` is provided for PSR-4 autoloading and 
 
 | Phase | Time | Throughput | Peak memory | Output |
 |---|---|---|---|---|
-| Write (split 2 parts, 5 sheets) | 20.0 s | ~50k rows/s | **2.0 MB** | 82.0 MB (86 B/row) |
+| Write (split 2 parts, 5 sheets) | 20–21 s | ~48–50k rows/s | **2.0 MB** | 82.0 MB (86 B/row) |
 | Verify (`verifySet`) | 0.6 s | — | — | 2 parts, hashes OK |
-| Read back (`importSet`) | 27.7 s | ~36k rows/s | **2.0 MB** | 1,000,000 rows, 0 mismatches |
-| Shared strings, 1M unique (50k budget) | 5.5 s | ~181k strings/s | 15.4 MB | spilled to disk, lookups OK |
+| Read back (`importSet`) | 28–36 s* | 28–36k rows/s | **2.0 MB** | 1,000,000 rows, 0 mismatches |
+| Shared strings, 1M unique (50k budget) | 6–7 s | ~140–180k strings/s | 15.4 MB | spilled to disk, lookups OK |
 
-Peak memory is flat at ~2 MB regardless of row count; it is not a multiple of the data size. The 128 MB `memory_limit` is never approached.
+\* Timings vary with host load (shared 8-core machine). Peak memory is flat at ~2 MB regardless of row count; it is not a multiple of the data size. The 128 MB `memory_limit` is never approached.
 
 Interop checks:
 
 - Generated parts pass `unzip -t`.
 - `openpyxl` (independent implementation) opens them and reads the expected sheets and values.
 - ExcelJS reads them; PHP reads part sets written by the Node.js edition (`test/InteropTest.php`, fixture in `test/fixtures/js-set`).
+- **Microsoft Excel 16.115** opens a generated workbook with dates, inline strings, control characters, emoji and sparse cells without a repair prompt.
+- **LibreOffice 25.2 Calc** opens a 100k-row split (25,000-row sheets) and re-saves it: 360,024 cells compared against the original, 0 differences.
+
+## Real-world conformance
+
+Tested against 53 real-world `.xlsx` files (the public regression corpora of `tafia/calamine` and `qax-os/excelize`: Excel/WPS/LibreOffice exports, merged cells, shared formulas, rich text, error values, dates, chartsheets, non-standard package layouts):
+
+- **46/53 matched openpyxl cell-for-cell** (sheet names, values, dates normalised as serials, booleans, error strings), including a 1,638-row / 15,770-cell real dataset. 0 mismatches.
+- **7/53 were skipped by the oracle** (openpyxl itself fails or times out on them: invalid workbook relationship, corrupt zip local header, huge sparse ranges). sheetfold read all 7 with plausible values; the Node edition agrees on 6 of 7 (the seventh is a deliberately corrupted zip: libzip tolerates it, fflate does not).
+- **LibreOffice-generated files**: a 100,000-row `.xlsx` written by LibreOffice (shared strings, styles, dates) reads back with 100,001 rows and exact checksum in 4.6 s at 8 MB peak memory.
+
+Bugs this testing found and fixed: CDATA sections in `<t>`/`<v>` were returned literally; ISO 8601 `t="d"` cells were strings instead of serials (now converted, including `date1904` and time-only values); chartsheets were listed/read as worksheets (now skipped by `listSheets`, clear error when read by name); workbooks whose part is not `xl/workbook.xml` (renamed `workbook2.xml`, root-level `workbook.xml`) were rejected.
 
 ## Formats: what is read, what is refused, and why
 
@@ -85,7 +97,8 @@ The format is detected from magic bytes (and the zip central directory), never f
 ## Honest limitations (v0.1)
 
 - **`.xlsx` / `.xlsm` only** — `.xls`, `.xlsb`, `.ods` are detected and rejected with a conversion hint (see above).
-- **Values only** — no styles, charts, images, merged cells, formula preservation. Dates are read back as serial numbers; dates written by `writeChunks` are serial numbers with a date format applied.
+- **Values only** — no styles, charts, images, merged cells, formula preservation. Dates are read back as serial numbers (numeric cells and ISO 8601 `t="d"` cells alike); dates written by `writeChunks` are serial numbers with a date format applied.
+- **Chartsheets / dialog sheets / macro sheets are not worksheets** — `listSheets` skips them; reading one by name raises an error. Sparse rows keep their original `rowNumber`, so a single cell at row 1,048,576 costs one row, not a million.
 - **Strings are truncated at 32,767 chars** (Excel's cell limit); longer input is truncated, not rejected.
 - **Splitting is per sheet part**, not aware of Excel's 1,048,576-row hard limit; keep `rowsPerSheet` ≤ 1,048,576.
 - **Reading a part twice** — one pass for `sharedStrings.xml` (if present), one for the worksheet. Input paths or streams are supported; streams are copied to a temp file first.

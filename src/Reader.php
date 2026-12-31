@@ -33,7 +33,8 @@ final class Reader
     }
 
     /**
-     * List the sheets of a workbook without reading any worksheet data.
+     * List the worksheets of a workbook without reading any data. Chartsheets, dialog sheets
+     * and macro sheets carry no cell grid and are skipped.
      *
      * @param string|resource|\SplFileInfo $input
      * @return list<array{name: string, entry: string}>
@@ -44,17 +45,11 @@ final class Reader
         try {
             $zip = self::openZip($mat['path']);
             try {
-                $workbook = (string) $zip->getFromName('xl/workbook.xml');
-                $rels = (string) $zip->getFromName('xl/_rels/workbook.xml.rels');
-                $sheets = self::parseWorkbookSheets($workbook);
-                $map = self::parseRelationships($rels);
                 $out = [];
-                foreach ($sheets as $i => $sheet) {
-                    $target = $sheet['rId'] !== null && isset($map[$sheet['rId']]) ? $map[$sheet['rId']] : null;
-                    $out[] = [
-                        'name' => $sheet['name'],
-                        'entry' => $target !== null ? self::resolveTarget($target) : 'xl/worksheets/sheet' . ($i + 1) . '.xml',
-                    ];
+                foreach (self::sheetEntries($zip) as $sheet) {
+                    if ($sheet['type'] === 'worksheet') {
+                        $out[] = ['name' => $sheet['name'], 'entry' => $sheet['entry']];
+                    }
                 }
                 return $out;
             } finally {
@@ -63,6 +58,81 @@ final class Reader
         } finally {
             ($mat['cleanup'])();
         }
+    }
+
+    /**
+     * Resolve every sheet of the package to { name, entry, type } using the root relationships
+     * (officeDocument target) and the workbook's own relationships. Handles workbooks whose
+     * parts are named or placed differently (xl/workbook2.xml, workbook.xml at the root, ...).
+     *
+     * @return list<array{name: string, entry: string, type: string}>
+     */
+    private static function sheetEntries(\ZipArchive $zip): array
+    {
+        [$workbookPath, $relsPath, $dir] = self::workbookParts($zip);
+        $workbook = (string) $zip->getFromName($workbookPath);
+        $rels = (string) $zip->getFromName($relsPath);
+        $sheets = self::parseWorkbookSheets($workbook);
+        $map = self::parseRelationships($rels);
+        $prefix = $dir === '.' ? '' : $dir . '/';
+        $out = [];
+        foreach ($sheets as $i => $sheet) {
+            $rel = $sheet['rId'] !== null && isset($map[$sheet['rId']]) ? $map[$sheet['rId']] : null;
+            $type = 'worksheet';
+            if ($rel !== null) {
+                $relType = strtolower($rel['type']);
+                if (str_ends_with($relType, '/chartsheet')) {
+                    $type = 'chartsheet';
+                } elseif (str_ends_with($relType, '/dialogsheet')) {
+                    $type = 'dialogsheet';
+                } elseif (str_ends_with($relType, '/macrosheet') || str_ends_with($relType, '/intlmacrosheet')) {
+                    $type = 'macrosheet';
+                }
+            }
+            $entry = $rel !== null && $rel['target'] !== ''
+                ? self::resolveTarget($rel['target'], $dir)
+                : $prefix . 'worksheets/sheet' . ($i + 1) . '.xml';
+            $out[] = ['name' => $sheet['name'], 'entry' => $entry, 'type' => $type];
+        }
+        return $out;
+    }
+
+    /**
+     * Locate the workbook part and its relationships file. The OPC spec puts the workbook path
+     * in `_rels/.rels` (officeDocument relationship); files that omit it fall back to
+     * `xl/workbook.xml`.
+     *
+     * @return array{0: string, 1: string, 2: string} [workbookPath, relsPath, baseDir]
+     */
+    private static function workbookParts(\ZipArchive $zip): array
+    {
+        $workbookPath = null;
+        $rootRels = $zip->getFromName('_rels/.rels');
+        if ($rootRels !== false) {
+            foreach (self::parseRelationships($rootRels) as $rel) {
+                if (str_ends_with(strtolower($rel['type']), '/officedocument') && $rel['target'] !== '') {
+                    $candidate = ltrim(str_replace('\\', '/', $rel['target']), '/');
+                    if ($zip->locateName($candidate) !== false) {
+                        $workbookPath = $candidate;
+                    }
+                    break;
+                }
+            }
+        }
+        if ($workbookPath === null) {
+            foreach (['xl/workbook.xml', 'workbook.xml'] as $candidate) {
+                if ($zip->locateName($candidate) !== false) {
+                    $workbookPath = $candidate;
+                    break;
+                }
+            }
+        }
+        if ($workbookPath === null) {
+            throw new SheetfoldException('sheetfold: no workbook part found in the package');
+        }
+        $dir = dirname($workbookPath);
+        $relsPath = ($dir === '.' ? '' : $dir . '/') . '_rels/' . basename($workbookPath) . '.rels';
+        return [$workbookPath, $relsPath, $dir];
     }
 
     /**
@@ -155,43 +225,45 @@ final class Reader
         try {
             $zip = self::openZip($path);
 
-            $workbook = (string) $zip->getFromName('xl/workbook.xml');
-            $rels = (string) $zip->getFromName('xl/_rels/workbook.xml.rels');
-            $sheets = self::parseWorkbookSheets($workbook);
-            $map = self::parseRelationships($rels);
+            [$workbookPath, $relsPath, $workbookDir] = self::workbookParts($zip);
+            $workbook = (string) $zip->getFromName($workbookPath);
+            $date1904 = (bool) preg_match('/<workbookPr\b[^>]*\bdate1904="(?:1|true)"/i', $workbook);
+
+            $allSheets = self::sheetEntries($zip);
+            $worksheets = array_values(array_filter($allSheets, static fn ($s) => $s['type'] === 'worksheet'));
 
             // resolve the worksheet entry
             $entry = null;
             if (is_int($sheet)) {
-                $ordered = [];
-                foreach ($sheets as $i => $s) {
-                    $target = $s['rId'] !== null && isset($map[$s['rId']]) ? $map[$s['rId']] : null;
-                    $ordered[] = $target !== null ? self::resolveTarget($target) : 'xl/worksheets/sheet' . ($i + 1) . '.xml';
+                if (!isset($worksheets[$sheet])) {
+                    throw new SheetfoldException('sheetfold: sheet index ' . $sheet . ' out of range (workbook has ' . count($worksheets) . ' worksheets)');
                 }
-                if (!isset($ordered[$sheet])) {
-                    throw new SheetfoldException('sheetfold: sheet index ' . $sheet . ' out of range (workbook has ' . count($ordered) . ' sheets)');
-                }
-                $entry = $ordered[$sheet];
+                $entry = $worksheets[$sheet]['entry'];
             } else {
                 $found = null;
-                foreach ($sheets as $s) {
+                foreach ($worksheets as $s) {
                     if ($s['name'] === $sheet) {
                         $found = $s;
                         break;
                     }
                 }
                 if ($found === null) {
-                    $names = implode(', ', array_map(static fn ($s) => $s['name'], $sheets));
+                    foreach ($allSheets as $s) {
+                        if ($s['name'] === $sheet) {
+                            throw new SheetfoldException('sheetfold: sheet "' . $sheet . '" is a ' . $s['type'] . ', not a worksheet (it has no cells)');
+                        }
+                    }
+                    $names = implode(', ', array_map(static fn ($s) => $s['name'], $worksheets));
                     throw new SheetfoldException('sheetfold: sheet "' . $sheet . '" not found (available: ' . $names . ')');
                 }
-                $target = $found['rId'] !== null && isset($map[$found['rId']]) ? $map[$found['rId']] : null;
-                $entry = $target !== null ? self::resolveTarget($target) : 'xl/worksheets/sheet1.xml';
+                $entry = $found['entry'];
             }
 
             // shared strings (only when the workbook has them)
             $sst = new SharedStrings($memoryLimitStrings, $memoryLimitBytes);
-            if ($zip->locateName('xl/sharedStrings.xml') !== false) {
-                $sstReader = self::openEntry($zip, 'xl/sharedStrings.xml');
+            $sstEntry = self::sharedStringsEntry($zip, $workbookDir, basename($workbookPath));
+            if ($sstEntry !== null) {
+                $sstReader = self::openEntry($zip, $sstEntry);
                 try {
                     while (true) {
                         if ($sstReader->nodeType === \XMLReader::ELEMENT && $sstReader->localName === 'si') {
@@ -215,7 +287,7 @@ final class Reader
             $emitted = 0;
             $lastRowNumber = 0;
             foreach (self::rowFragments($zip, $entry) as $fragment) {
-                $row = self::parseRow($fragment, $sst, $lastRowNumber);
+                $row = self::parseRow($fragment, $sst, $lastRowNumber, $date1904);
                 if ($row === null) {
                     continue;
                 }
@@ -251,31 +323,82 @@ final class Reader
         return $sheets;
     }
 
-    /** @return array<string, string> */
+    /** @return array<string, array{target: string, type: string}> */
     private static function parseRelationships(string $xml): array
     {
         $rels = [];
         if (preg_match_all('/<Relationship\b([^>]*?)\/?>/', $xml, $m)) {
             foreach ($m[1] as $attrs) {
                 $id = Xml::attr($attrs, 'Id');
-                $target = Xml::attr($attrs, 'Target');
-                if ($id !== null && $target !== null) {
-                    $rels[$id] = $target;
+                if ($id !== null) {
+                    $rels[$id] = [
+                        'target' => Xml::attr($attrs, 'Target') ?? '',
+                        'type' => Xml::attr($attrs, 'Type') ?? '',
+                    ];
                 }
             }
         }
         return $rels;
     }
 
-    private static function resolveTarget(string $target): string
+    /** Resolve a relationship target against the directory of the part that owns it. */
+    private static function resolveTarget(string $target, string $baseDir): string
     {
+        $target = str_replace('\\', '/', $target);
         if (str_starts_with($target, '/')) {
-            return substr($target, 1);
+            $target = ltrim($target, '/');
+        } elseif ($baseDir !== '.' && $baseDir !== '' && !str_starts_with($target, $baseDir . '/') && !str_starts_with($target, 'xl/')) {
+            $target = $baseDir . '/' . preg_replace('~^\./~', '', $target);
         }
-        if (str_starts_with($target, 'xl/')) {
+        if ($baseDir === '.' && str_starts_with($target, 'xl/') && !str_starts_with($target, './')) {
             return $target;
         }
-        return 'xl/' . preg_replace('~^\./~', '', $target);
+        return $target;
+    }
+
+    /** Resolve xl/sharedStrings.xml through the workbook relationships (fallback: conventional path). */
+    private static function sharedStringsEntry(\ZipArchive $zip, string $baseDir, string $workbookBase = 'workbook.xml'): ?string
+    {
+        $prefix = $baseDir === '.' ? '' : $baseDir . '/';
+        $relsPath = $prefix . '_rels/' . $workbookBase . '.rels';
+        $rels = $zip->getFromName($relsPath);
+        if ($rels !== false) {
+            foreach (self::parseRelationships($rels) as $rel) {
+                if (str_ends_with(strtolower($rel['type']), '/sharedstrings') && $rel['target'] !== '') {
+                    $candidate = self::resolveTarget($rel['target'], $baseDir);
+                    if ($zip->locateName($candidate) !== false) {
+                        return $candidate;
+                    }
+                }
+            }
+        }
+        foreach ([$prefix . 'sharedStrings.xml', 'xl/sharedStrings.xml'] as $candidate) {
+            if ($zip->locateName($candidate) !== false) {
+                return $candidate;
+            }
+        }
+        return null;
+    }
+
+    /** ISO 8601 date/time cell (t="d") -> Excel serial number in the workbook's date system. */
+    private static function isoDateToSerial(string $raw, bool $date1904): int|float|string
+    {
+        try {
+            $dt = new \DateTimeImmutable($raw);
+        } catch (\Throwable) {
+            return $raw;
+        }
+        // time-only value ("10:10:10"): fraction of a day, no date part
+        if (preg_match('/^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/', trim($raw))) {
+            [$h, $m] = array_map('intval', explode(':', trim($raw)));
+            $rest = substr_count(trim($raw), ':') === 2 ? (float) substr(trim($raw), strrpos(trim($raw), ':') + 1) : 0.0;
+            return round(($h * 3600 + $m * 60 + $rest) / 86400, 10);
+        }
+        $utc = $dt->setTimezone(new \DateTimeZone('UTC'));
+        $seconds = $utc->getTimestamp() + ((int) $utc->format('u')) / 1000000;
+        $epoch = $date1904 ? 24107 : 25569; // serial of 1970-01-01
+        $serial = $seconds / 86400 + $epoch;
+        return round($serial, 10);
     }
 
     /**
@@ -381,7 +504,7 @@ final class Reader
     }
 
     /** @return array{rowNumber: int, values: list<mixed>}|null */
-    private static function parseRow(string $fragment, SharedStrings $sst, int $prevRowNumber): ?array
+    private static function parseRow(string $fragment, SharedStrings $sst, int $prevRowNumber, bool $date1904 = false): ?array
     {
         $start = strpos($fragment, '<row');
         if ($start === false) {
@@ -421,9 +544,12 @@ final class Reader
                         $value = Xml::textOf($inner);
                         $has = true;
                     } elseif (($vStart = strpos($inner, '<v>')) !== false && ($vEnd = strpos($inner, '</v>', $vStart + 3)) !== false) {
-                        $raw = Xml::decode(substr($inner, $vStart + 3, $vEnd - $vStart - 3));
+                        $raw = Xml::decodeText(substr($inner, $vStart + 3, $vEnd - $vStart - 3));
                         if ($type === 's') {
                             $value = $sst->get((int) $raw);
+                            $has = true;
+                        } elseif ($type === 'd') {
+                            $value = self::isoDateToSerial($raw, $date1904);
                             $has = true;
                         } elseif ($type === 'b') {
                             $value = $raw === '1' || $raw === 'true';

@@ -15,6 +15,30 @@ final class Xml
         return html_entity_decode($value, ENT_QUOTES | ENT_XML1, 'UTF-8');
     }
 
+    /**
+     * Decode raw XML character data: entity references are decoded, `<![CDATA[...]]>` wrappers
+     * are unwrapped (their payload is literal text, so it must not be entity-decoded again).
+     */
+    public static function decodeText(string $raw): string
+    {
+        if (!str_contains($raw, '<![CDATA[')) {
+            return self::decode($raw);
+        }
+        $out = '';
+        $pos = 0;
+        while (($start = strpos($raw, '<![CDATA[', $pos)) !== false) {
+            $out .= self::decode(substr($raw, $pos, $start - $pos));
+            $end = strpos($raw, ']]>', $start + 9);
+            if ($end === false) {
+                $out .= substr($raw, $start + 9);
+                return $out;
+            }
+            $out .= substr($raw, $start + 9, $end - $start - 9);
+            $pos = $end + 3;
+        }
+        return $out . self::decode(substr($raw, $pos));
+    }
+
     public static function escape(string $value): string
     {
         // XML 1.0 forbids most control characters outright
@@ -70,7 +94,7 @@ final class Xml
             return '';
         }
         $gt = strpos($inner, '>', $first);
-        if ($gt !== false && strpos($inner, '<t', $first + 2) === false && !str_contains($inner, '<rPh')) {
+        if ($gt !== false && strpos($inner, '<t', $first + 2) === false && !str_contains($inner, '<rPh') && !str_contains($inner, '<![CDATA[')) {
             $last = strrpos($inner, '</t>');
             if ($last !== false && $last > $gt) {
                 return self::decode(substr($inner, $gt + 1, $last - $gt - 1));
@@ -86,7 +110,7 @@ final class Xml
         }
         $out = '';
         foreach ($m[1] as $text) {
-            $out .= self::decode($text);
+            $out .= self::decodeText($text);
         }
         return $out;
     }
